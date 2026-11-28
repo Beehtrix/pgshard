@@ -1,7 +1,10 @@
 name: ci
 
 on:
+  # Branch pushes are covered by the PR run. Without the filter, a push to a
+  # PR branch runs the workflow twice.
   push:
+    branches: [main]
   pull_request:
 
 jobs:
