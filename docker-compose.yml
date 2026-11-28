@@ -1,0 +1,30 @@
+version: '3.8'
+services:
+  shard0:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgshard_data0:/var/lib/postgresql
+      - ./init:/docker-entrypoint-initdb.d
+  shard1:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgshard_data1:/var/lib/postgresql
+      - ./init:/docker-entrypoint-initdb.d
+
+volumes:
+  pgshard_data0:
+  pgshard_data1:

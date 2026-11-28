@@ -1,0 +1,37 @@
+# pgshard configuration.
+#
+# Agents are a whitelist. An agent with no entry here is denied every query.
+# The agent id comes from the libpq options parameter:
+#   -c pgshard.agent_id=billing-bot
+# A client that sends no identity is called "-".
+
+listen_addr: ":6161"
+shard_key: id
+query_timeout: 5s
+
+shards:
+  - name: shard0
+    addr: localhost:5432
+  - name: shard1
+    addr: localhost:5433
+
+agents:
+  # Anonymous connections, which means plain psql during development.
+  # Read only, so an unidentified client cannot change anything.
+  - id: "-"
+    operations: [SELECT]
+    tables: [users]
+
+  - id: billing-bot
+    operations: [SELECT, INSERT]
+    tables: [users]
+
+  # Reads only. Useful for showing a denial in a demo.
+  - id: reporting-bot
+    operations: [SELECT]
+    tables: [users]
+
+  # Any operation on users. Dev only. Remove before using this config anywhere real.
+  - id: admin-bot
+    operations: ["*"]
+    tables: [users]

@@ -1,0 +1,506 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/faranjit/pgshard/internal/agent"
+	"github.com/faranjit/pgshard/internal/audit"
+	"github.com/faranjit/pgshard/internal/config"
+	"github.com/faranjit/pgshard/internal/policy"
+	"github.com/faranjit/pgshard/internal/protocol"
+	"github.com/faranjit/pgshard/internal/query"
+	"github.com/faranjit/pgshard/internal/router"
+	"github.com/faranjit/pgshard/internal/scatter"
+	pg_query "github.com/pganalyze/pg_query_go/v6"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+)
+
+var connSeq atomic.Uint64
+
+// session lifecycle, query loop, execution
+type Proxy struct {
+	cfg      *config.Config
+	router   *router.Router
+	policy   *policy.Policy
+	audit    *audit.Logger
+	sessions sync.WaitGroup
+
+	// conns are the open clients. ReadMessage does not watch ctx, so an
+	// idle psql stays in the session until its socket is closed.
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+func New(cfg *config.Config, router *router.Router, policy *policy.Policy, audit *audit.Logger) *Proxy {
+	return &Proxy{
+		cfg:    cfg,
+		router: router,
+		policy: policy,
+		audit:  audit,
+	}
+}
+
+func (p *Proxy) ListenAndServe(ctx context.Context) error {
+	listener, err := net.Listen("tcp", p.cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+
+	go func() {
+		<-ctx.Done()
+		listener.Close()
+		p.closeConns()
+	}()
+
+	for {
+		clientConn, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			debugf("Failed to accept client connection: %v", err)
+			continue
+		}
+		p.sessions.Add(1)
+		go func() {
+			defer p.sessions.Done()
+			p.handleClient(clientConn)
+		}()
+	}
+	p.sessions.Wait()
+	return nil
+}
+
+func (p *Proxy) addConn(c net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conns == nil {
+		p.conns = make(map[net.Conn]struct{})
+	}
+	p.conns[c] = struct{}{}
+}
+
+func (p *Proxy) removeConn(c net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.conns, c)
+}
+
+func (p *Proxy) closeConns() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for c := range p.conns {
+		c.Close()
+	}
+}
+
+func (p *Proxy) handleClient(clientConn net.Conn) {
+	p.addConn(clientConn)
+	defer p.removeConn(clientConn)
+	defer clientConn.Close()
+
+	debugf("New client connected from: %s", clientConn.RemoteAddr())
+
+	startup, err := protocol.ReadStartup(clientConn)
+	if err != nil {
+		debugf("startup from %s: %v", clientConn.RemoteAddr(), err)
+		return
+	}
+
+	s := &session{
+		proxy:   p,
+		client:  clientConn,
+		startup: startup,
+		id:      connSeq.Add(1),
+		agentID: agent.Identify(startup.Params),
+	}
+	debugf("conn=%d agent=%s client=%s connected", s.id, s.agentID, clientConn.RemoteAddr())
+
+	if err := s.run(); err != nil {
+		debugf("session %s: %v", clientConn.RemoteAddr(), err)
+	}
+}
+
+type session struct {
+	proxy   *Proxy
+	client  net.Conn
+	startup *protocol.StartupMessage // header + payload, for replay to backends
+	id      uint64                   // correlates log lines from one connection
+	agentID string                   // asserted, not verified
+}
+
+func (s *session) run() error {
+	if s.startup.NeedsDowngrade {
+		debugf("client requires downgrade with options: %v", s.startup.UnknownOptions)
+		if err := s.send(protocol.NegotiateProtocolVersion(protocol.ProtocolV30, s.startup.UnknownOptions)); err != nil {
+			return err
+		}
+	}
+
+	// Pretend to be Postgres so the client goes idle and sends us a query.
+	if err := s.send(protocol.AuthenticationOk()); err != nil {
+		return err
+	}
+
+	if err := s.send(protocol.ReadyForQuery(protocol.TxIdle)); err != nil {
+		return err
+	}
+
+	for {
+		msg, err := protocol.ReadMessage(s.client)
+		if err != nil {
+			return err // includes client disconnect
+		}
+
+		switch msg.Type {
+		case protocol.MsgTerminate:
+			return nil
+
+		case protocol.MsgQuery:
+			if err := s.handleQuery(msg); err != nil {
+				return err
+			}
+
+		default:
+			if err := s.fail(protocol.SQLStateFeatureNotSupported,
+				fmt.Sprintf("message type %q not supported", msg.Type)); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *session) handleQuery(msg *protocol.Message) error {
+	started := time.Now()
+	queryCtx, span := otel.Tracer("pgshard").Start(context.Background(), "query")
+	defer span.End()
+	traceID := span.SpanContext().TraceID().String()
+
+	sql := msg.QueryString()
+	debugf("conn=%d raw=%q payload=%d", s.id, sql, len(msg.Payload))
+
+	stmt, err := query.Parse(sql)
+	if err != nil {
+		return s.fail(protocol.SQLStateFeatureNotSupported, fmt.Sprintf("cannot parse query: %v", err))
+	}
+
+	norm, fp := queryShape(sql)
+
+	if err := s.proxy.policy.Check(s.agentID, stmt); err != nil {
+		debugf("conn=%d agent=%s decision=deny op=%s tables=%v query=%q reason=%v",
+			s.id, s.agentID, stmt.Op, stmt.Tables, sql, err)
+		sendErr := s.fail(protocol.SQLStateInsufficientPriv, err.Error())
+		markSpan(span, s.agentID, audit.DecisionDeny, audit.RouteNone, protocol.SQLStateInsufficientPriv, err.Error(), []string{})
+		s.proxy.audit.Write(audit.Record{
+			Conn:        s.id,
+			Agent:       s.agentID,
+			Op:          string(stmt.Op),
+			Tables:      stmt.Tables,
+			Route:       audit.RouteNone,
+			Decision:    audit.DecisionDeny,
+			Reason:      err.Error(),
+			SQLState:    protocol.SQLStateInsufficientPriv,
+			Duration:    time.Since(started),
+			Rows:        0,
+			SQL:         norm,
+			Fingerprint: fp,
+			TraceID:     traceID,
+		})
+		return sendErr
+	}
+
+	ctx, cancel := context.WithTimeout(queryCtx, s.proxy.cfg.QueryTimeout)
+	defer cancel()
+
+	plan, err := s.proxy.router.Route(stmt)
+	if err != nil {
+		reason := fmt.Sprintf("cannot route query: %v", err)
+		sendErr := s.fail(protocol.SQLStateFeatureNotSupported, reason)
+		markSpan(span, s.agentID, audit.DecisionReject, audit.RouteNone, protocol.SQLStateFeatureNotSupported, reason, []string{})
+		s.proxy.audit.Write(audit.Record{
+			Conn:        s.id,
+			Agent:       s.agentID,
+			Op:          string(stmt.Op),
+			Tables:      stmt.Tables,
+			Route:       audit.RouteNone,
+			Decision:    audit.DecisionReject,
+			Reason:      reason,
+			SQLState:    protocol.SQLStateFeatureNotSupported,
+			Duration:    time.Since(started),
+			Rows:        0,
+			SQL:         norm,
+			Fingerprint: fp,
+			TraceID:     traceID,
+		})
+
+		return sendErr
+	}
+
+	if len(plan.Shards) == 1 {
+		shard := s.proxy.cfg.Shards[plan.Shards[0]]
+		debugf("conn=%d agent=%s shard=%s query=%q", s.id, s.agentID, shard.Name, sql)
+		out, err := s.executeOn(ctx, shard, msg)
+		markSpan(span, s.agentID, audit.DecisionAllow, audit.RouteKeyed, out.SQLState, out.Reason, []string{shard.Name})
+		s.proxy.audit.Write(audit.Record{
+			Conn:        s.id,
+			Agent:       s.agentID,
+			Op:          string(stmt.Op),
+			Tables:      stmt.Tables,
+			Shards:      []string{shard.Name},
+			Route:       audit.RouteKeyed,
+			Decision:    audit.DecisionAllow,
+			Reason:      out.Reason,
+			SQLState:    out.SQLState,
+			Duration:    time.Since(started),
+			Rows:        out.Rows,
+			SQL:         norm,
+			Fingerprint: fp,
+			TraceID:     traceID,
+		})
+		return err
+	}
+
+	shards := make([]config.ShardConfig, len(plan.Shards))
+	names := make([]string, len(plan.Shards))
+	for i, idx := range plan.Shards {
+		shards[i] = s.proxy.cfg.Shards[idx]
+		names[i] = shards[i].Name
+	}
+
+	debugf("conn=%d agent=%s shards=%d mode=scatter query=%q", s.id, s.agentID, len(shards), sql)
+
+	out, err := scatter.Execute(ctx, scatter.Request{
+		ConnID:  s.id,
+		Shards:  shards,
+		Startup: s.startup.Raw,
+		Query:   msg,
+		Client:  s.client,
+		Sort:    plan.Sort,
+		Limit:   plan.Limit,
+	})
+	markSpan(span, s.agentID, audit.DecisionAllow, audit.RouteScatter, out.SQLState, out.Reason, names)
+	s.proxy.audit.Write(audit.Record{
+		Conn:        s.id,
+		Agent:       s.agentID,
+		Op:          string(stmt.Op),
+		Tables:      stmt.Tables,
+		Shards:      names,
+		Route:       audit.RouteScatter,
+		Decision:    audit.DecisionAllow,
+		Reason:      out.Reason,
+		SQLState:    out.SQLState,
+		Duration:    time.Since(started),
+		Rows:        out.Rows,
+		SQL:         norm,
+		Fingerprint: fp,
+		TraceID:     traceID,
+	})
+
+	return err
+}
+
+func queryShape(sql string) (string, string) {
+	norm, err := pg_query.Normalize(sql)
+	if err != nil {
+		return "", ""
+	}
+
+	fp, err := pg_query.Fingerprint(sql)
+	if err != nil {
+		return norm, ""
+	}
+
+	return norm, fp
+}
+
+// executeOn runs one query on one shard.
+//
+// Failures before the query is sent are reported to the client and the session
+// stays open. Failures while relaying the result end the session, because the
+// client may already have part of a response and its state is unknown.
+func (s *session) executeOn(ctx context.Context, shard config.ShardConfig, query *protocol.Message) (audit.Outcome, error) {
+	limit := timeoutOf(ctx)
+	tracer := otel.Tracer("pgshard")
+
+	dialCtx, span := tracer.Start(ctx, "dial")
+	backend, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", shard.Addr)
+	if err != nil {
+		spanEnd(span, shard.Name, endReason(ctx))
+		return s.shardUnavailable(ctx, shard, err, limit)
+	}
+	spanEnd(span, shard.Name, "ok")
+	defer backend.Close()
+
+	// Closing the conn unblocks ReadMessage when the query timeout fires.
+	// net.Conn reads do not watch ctx.
+	stop := context.AfterFunc(ctx, func() {
+		backend.Close()
+	})
+	defer stop()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		backend.SetDeadline(deadline)
+	}
+
+	// Replay the client's startup message to the backend
+	_, span = tracer.Start(ctx, "startup")
+	if _, err := backend.Write(s.startup.Raw); err != nil {
+		spanEnd(span, shard.Name, endReason(ctx))
+		return s.shardUnavailable(ctx, shard, err, limit)
+	}
+
+	rejection, err := protocol.DrainUntilReady(backend)
+	if err != nil {
+		spanEnd(span, shard.Name, endReason(ctx))
+		return s.shardUnavailable(ctx, shard, err, limit)
+	}
+	if rejection != nil {
+		spanEnd(span, shard.Name, endReason(ctx))
+		// Pass the backend's own error through, it says more than ours would.
+		debugf("conn=%d shard=%s rejected startup", s.id, shard.Name)
+		out := audit.Outcome{Reason: "backend rejected startup"}
+		if err := s.send(rejection); err != nil {
+			return out, err
+		}
+		return out, s.send(protocol.ReadyForQuery(protocol.TxIdle))
+	}
+	spanEnd(span, shard.Name, "ok")
+
+	// send the query and relay the answer to the client.
+	_, span = tracer.Start(ctx, "query")
+	if err := protocol.WriteMessage(backend, query); err != nil {
+		spanEnd(span, shard.Name, endReason(ctx))
+		return s.shardUnavailable(ctx, shard, err, limit)
+	}
+
+	rows, err := s.relayUntilReady(backend)
+	if err != nil {
+		spanEnd(span, shard.Name, endReason(ctx))
+		return audit.Outcome{Rows: rows}, err
+	}
+
+	spanEnd(span, shard.Name, "ok")
+	return audit.Outcome{Rows: rows}, nil
+}
+
+func (s *session) shardUnavailable(ctx context.Context, shard config.ShardConfig, err error, limit time.Duration) (audit.Outcome, error) {
+	debugf("conn=%d shard=%s error=%v", s.id, shard.Name, err)
+	out := audit.Outcome{}
+
+	if isTimeout(ctx, err) {
+		out.SQLState = protocol.SQLStateQueryCanceled
+		out.Reason = fmt.Sprintf("shard %s timed out after %s", shard.Name, limit)
+	} else {
+		out.SQLState = protocol.SQLStateConnectionFailure
+		out.Reason = fmt.Sprintf("shard %s is unavailable", shard.Name)
+	}
+	return out, s.fail(out.SQLState, out.Reason)
+}
+
+func timeoutOf(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	d := time.Until(deadline)
+	if d < 0 {
+		return 0
+	}
+	return d.Round(time.Millisecond)
+}
+
+func isTimeout(ctx context.Context, err error) bool {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// fail sends an error plus ReadyForQuery so the session stays usable.
+func (s *session) fail(code, message string) error {
+	if err := s.send(protocol.ErrorResponse(code, message)); err != nil {
+		return err
+	}
+	return s.send(protocol.ReadyForQuery(protocol.TxIdle))
+}
+
+func (s *session) send(m *protocol.Message) error {
+	return protocol.WriteMessage(s.client, m)
+}
+
+// relayUntilReady forwards the backend's response to the client.
+func (s *session) relayUntilReady(backend net.Conn) (int, error) {
+	var rows int
+	for {
+		msg, err := protocol.ReadMessage(backend)
+		if err != nil {
+			return rows, err
+		}
+		if err := s.send(msg); err != nil {
+			return rows, err
+		}
+		// A bad tag must not drop the session. The rows are already sent.
+		if msg.Type == protocol.MsgCommandComplete {
+			if n, err := protocol.RowCount(protocol.CommandTag(msg)); err == nil {
+				rows = int(n)
+			}
+		}
+		if msg.Type == protocol.MsgReadyForQuery {
+			return rows, nil
+		}
+	}
+}
+
+func markSpan(span trace.Span, agent, decision, route, sqlstate, reason string, shards []string) {
+	span.SetAttributes(
+		attribute.String("agent", agent),
+		attribute.String("decision", decision),
+		attribute.String("route", route),
+		attribute.String("sqlstate", sqlstate),
+		attribute.StringSlice("shards", shards),
+	)
+	if decision != audit.DecisionAllow || sqlstate != "" {
+		span.SetStatus(codes.Error, reason)
+	}
+}
+
+func spanEnd(span trace.Span, shard, end string) {
+	span.SetAttributes(
+		attribute.String("shard", shard),
+		attribute.String("end", end),
+	)
+	span.End()
+}
+
+func endReason(ctx context.Context) string {
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return "timeout"
+	case context.Canceled:
+		return "canceled"
+	default:
+		return "error"
+	}
+}
+
+// debugf is the local text log. It stays off the audit channel.
+// PGSHARD_DEBUG=1 turns it on. Anything else, including unset, stays quiet.
+func debugf(format string, args ...any) {
+	if os.Getenv("PGSHARD_DEBUG") != "1" {
+		return
+	}
+	log.Printf(format, args...)
+}
