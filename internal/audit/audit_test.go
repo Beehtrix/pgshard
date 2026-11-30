@@ -29,7 +29,7 @@ func TestWriteDeny(t *testing.T) {
 		Decision: DecisionDeny,
 		Reason:   "operation not allowed for this agent: DELETE",
 		SQLState: "42501",
-		Duration: 1500 * time.Microsecond,
+		Duration: 125 * time.Microsecond,
 		Rows:     0,
 	})
 
@@ -45,6 +45,12 @@ func TestWriteDeny(t *testing.T) {
 	}
 	if shards, ok := got["shards"].([]any); !ok || len(shards) != 0 {
 		t.Fatalf("shards = %#v, want []", got["shards"])
+	}
+	if got["duration_us"] != float64(125) {
+		t.Fatalf("duration_us = %v, want 125", got["duration_us"])
+	}
+	if _, ok := got["duration_ms"]; ok {
+		t.Fatal("audit record still contains duration_ms")
 	}
 }
 

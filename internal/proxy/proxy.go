@@ -193,7 +193,9 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 
 	stmt, err := query.Parse(sql)
 	if err != nil {
-		return s.fail(protocol.SQLStateFeatureNotSupported, fmt.Sprintf("cannot parse query: %v", err))
+		reason := fmt.Sprintf("cannot parse query: %v", err)
+		span.SetStatus(codes.Error, reason)
+		return s.fail(protocol.SQLStateFeatureNotSupported, reason)
 	}
 
 	norm, fp := queryShape(sql)
@@ -202,8 +204,7 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 		debugf("conn=%d agent=%s decision=deny op=%s tables=%v query=%q reason=%v",
 			s.id, s.agentID, stmt.Op, stmt.Tables, sql, err)
 		sendErr := s.fail(protocol.SQLStateInsufficientPriv, err.Error())
-		markSpan(span, s.agentID, audit.DecisionDeny, audit.RouteNone, protocol.SQLStateInsufficientPriv, err.Error(), []string{})
-		s.proxy.audit.Write(audit.Record{
+		s.recordQuery(span, started, audit.Record{
 			Conn:        s.id,
 			Agent:       s.agentID,
 			Op:          string(stmt.Op),
@@ -212,12 +213,11 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 			Decision:    audit.DecisionDeny,
 			Reason:      err.Error(),
 			SQLState:    protocol.SQLStateInsufficientPriv,
-			Duration:    time.Since(started),
 			Rows:        0,
 			SQL:         norm,
 			Fingerprint: fp,
 			TraceID:     traceID,
-		})
+		}, sendErr)
 		return sendErr
 	}
 
@@ -228,8 +228,7 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 	if err != nil {
 		reason := fmt.Sprintf("cannot route query: %v", err)
 		sendErr := s.fail(protocol.SQLStateFeatureNotSupported, reason)
-		markSpan(span, s.agentID, audit.DecisionReject, audit.RouteNone, protocol.SQLStateFeatureNotSupported, reason, []string{})
-		s.proxy.audit.Write(audit.Record{
+		s.recordQuery(span, started, audit.Record{
 			Conn:        s.id,
 			Agent:       s.agentID,
 			Op:          string(stmt.Op),
@@ -238,12 +237,11 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 			Decision:    audit.DecisionReject,
 			Reason:      reason,
 			SQLState:    protocol.SQLStateFeatureNotSupported,
-			Duration:    time.Since(started),
 			Rows:        0,
 			SQL:         norm,
 			Fingerprint: fp,
 			TraceID:     traceID,
-		})
+		}, sendErr)
 
 		return sendErr
 	}
@@ -252,8 +250,7 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 		shard := s.proxy.cfg.Shards[plan.Shards[0]]
 		debugf("conn=%d agent=%s shard=%s query=%q", s.id, s.agentID, shard.Name, sql)
 		out, err := s.executeOn(ctx, shard, msg)
-		markSpan(span, s.agentID, audit.DecisionAllow, audit.RouteKeyed, out.SQLState, out.Reason, []string{shard.Name})
-		s.proxy.audit.Write(audit.Record{
+		s.recordQuery(span, started, audit.Record{
 			Conn:        s.id,
 			Agent:       s.agentID,
 			Op:          string(stmt.Op),
@@ -263,12 +260,11 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 			Decision:    audit.DecisionAllow,
 			Reason:      out.Reason,
 			SQLState:    out.SQLState,
-			Duration:    time.Since(started),
 			Rows:        out.Rows,
 			SQL:         norm,
 			Fingerprint: fp,
 			TraceID:     traceID,
-		})
+		}, err)
 		return err
 	}
 
@@ -290,8 +286,7 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 		Sort:    plan.Sort,
 		Limit:   plan.Limit,
 	})
-	markSpan(span, s.agentID, audit.DecisionAllow, audit.RouteScatter, out.SQLState, out.Reason, names)
-	s.proxy.audit.Write(audit.Record{
+	s.recordQuery(span, started, audit.Record{
 		Conn:        s.id,
 		Agent:       s.agentID,
 		Op:          string(stmt.Op),
@@ -301,12 +296,11 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 		Decision:    audit.DecisionAllow,
 		Reason:      out.Reason,
 		SQLState:    out.SQLState,
-		Duration:    time.Since(started),
 		Rows:        out.Rows,
 		SQL:         norm,
 		Fingerprint: fp,
 		TraceID:     traceID,
-	})
+	}, err)
 
 	return err
 }
@@ -385,14 +379,18 @@ func (s *session) executeOn(ctx context.Context, shard config.ShardConfig, query
 		return s.shardUnavailable(ctx, shard, err, limit)
 	}
 
-	rows, err := s.relayUntilReady(backend)
+	out, err := s.relayUntilReady(backend)
 	if err != nil {
 		spanEnd(span, shard.Name, endReason(ctx))
-		return audit.Outcome{Rows: rows}, err
+		return out, err
 	}
 
-	spanEnd(span, shard.Name, "ok")
-	return audit.Outcome{Rows: rows}, nil
+	if out.Reason != "" {
+		spanEnd(span, shard.Name, "error")
+	} else {
+		spanEnd(span, shard.Name, "ok")
+	}
+	return out, nil
 }
 
 func (s *session) shardUnavailable(ctx context.Context, shard config.ShardConfig, err error, limit time.Duration) (audit.Outcome, error) {
@@ -442,39 +440,50 @@ func (s *session) send(m *protocol.Message) error {
 }
 
 // relayUntilReady forwards the backend's response to the client.
-func (s *session) relayUntilReady(backend net.Conn) (int, error) {
-	var rows int
+func (s *session) relayUntilReady(backend net.Conn) (audit.Outcome, error) {
+	var out audit.Outcome
 	for {
 		msg, err := protocol.ReadMessage(backend)
 		if err != nil {
-			return rows, err
+			return out, err
 		}
 		if err := s.send(msg); err != nil {
-			return rows, err
+			return out, err
 		}
 		// A bad tag must not drop the session. The rows are already sent.
 		if msg.Type == protocol.MsgCommandComplete {
 			if n, err := protocol.RowCount(protocol.CommandTag(msg)); err == nil {
-				rows = int(n)
+				out.Rows = int(n)
 			}
 		}
+		if msg.Type == protocol.MsgErrorResponse {
+			out.Reason = "backend rejected query"
+		}
 		if msg.Type == protocol.MsgReadyForQuery {
-			return rows, nil
+			return out, nil
 		}
 	}
 }
 
-func markSpan(span trace.Span, agent, decision, route, sqlstate, reason string, shards []string) {
+func (s *session) recordQuery(span trace.Span, started time.Time, record audit.Record, queryErr error) {
+	record.Duration = time.Since(started)
 	span.SetAttributes(
-		attribute.String("agent", agent),
-		attribute.String("decision", decision),
-		attribute.String("route", route),
-		attribute.String("sqlstate", sqlstate),
-		attribute.StringSlice("shards", shards),
+		attribute.String("agent", record.Agent),
+		attribute.String("decision", record.Decision),
+		attribute.String("route", record.Route),
+		attribute.String("sqlstate", record.SQLState),
+		attribute.StringSlice("shards", record.Shards),
+		attribute.Int64("duration_us", record.Duration.Microseconds()),
 	)
-	if decision != audit.DecisionAllow || sqlstate != "" {
-		span.SetStatus(codes.Error, reason)
+	switch {
+	case record.Decision != audit.DecisionAllow || record.SQLState != "" || record.Reason != "":
+		span.SetStatus(codes.Error, record.Reason)
+	case queryErr != nil:
+		span.SetStatus(codes.Error, "query response interrupted")
+	default:
+		span.SetStatus(codes.Ok, "")
 	}
+	s.proxy.audit.Write(record)
 }
 
 func spanEnd(span trace.Span, shard, end string) {

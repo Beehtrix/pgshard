@@ -17,6 +17,9 @@ import (
 	"github.com/faranjit/pgshard/internal/config"
 	"github.com/faranjit/pgshard/internal/protocol"
 	"github.com/faranjit/pgshard/internal/query"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/goleak"
 )
 
@@ -361,6 +364,11 @@ func (timeoutErr) Timeout() bool   { return true }
 func (timeoutErr) Temporary() bool { return true }
 
 func TestExecuteTwoShards(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	recorder := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(trace.NewTracerProvider(trace.WithSpanProcessor(recorder)))
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
 	s0 := startShard(t, canned{tableOID: 11, rows: []string{"a"}, tag: "SELECT 1"})
 	s1 := startShard(t, canned{tableOID: 22, rows: []string{"b", "c"}, tag: "SELECT 2"})
 
@@ -407,6 +415,18 @@ func TestExecuteTwoShards(t *testing.T) {
 	if rows != 3 || tag != "SELECT 3" {
 		t.Fatalf("rows=%d tag=%q", rows, tag)
 	}
+
+	for _, span := range recorder.Ended() {
+		if span.Name() == "merge" {
+			for _, attr := range span.Attributes() {
+				if attr.Key == "shard" {
+					t.Fatalf("merge span unexpectedly has a shard attribute: %q", attr.Value.AsString())
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("no merge span recorded")
 }
 
 func TestExecuteSortsAndCuts(t *testing.T) {

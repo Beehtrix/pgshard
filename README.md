@@ -28,8 +28,11 @@ Working:
 - A slow or paused shard fails after `query_timeout` (`57014`) instead of hanging
 
 - Audit log: one JSON line per allow, deny or reject, with agent, operation,
-  tables, shards and timing
-- OpenTelemetry traces for each query and each shard step, printed to stdout
+  tables, shards and integer timing in microseconds (`duration_us`)
+- OpenTelemetry traces for each query and each shard step, printed to stdout.
+  Query spans carry `duration_us` and report `Ok` for a successful allow or
+  `Error` for a denial, rejection or execution failure. A scatter merge span
+  covers all participating shards.
 
 Not working yet: everything in [Known limitations](#known-limitations).
 

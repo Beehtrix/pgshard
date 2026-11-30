@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -13,6 +15,9 @@ import (
 	"github.com/faranjit/pgshard/internal/policy"
 	"github.com/faranjit/pgshard/internal/protocol"
 	"github.com/faranjit/pgshard/internal/router"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // startSession runs a proxy session against shardAddr and returns the client end.
@@ -158,5 +163,45 @@ func TestSlowShardTimesOut(t *testing.T) {
 		if !bytes.Contains(msgs[0].Payload, []byte(protocol.SQLStateQueryCanceled)) {
 			t.Fatalf("error does not carry %s: %q", protocol.SQLStateQueryCanceled, msgs[0].Payload)
 		}
+	}
+}
+
+func TestQuerySpanStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		decision string
+		sqlstate string
+		reason   string
+		queryErr error
+		status   codes.Code
+	}{
+		{name: "clean allow", decision: audit.DecisionAllow, status: codes.Ok},
+		{name: "deny", decision: audit.DecisionDeny, sqlstate: protocol.SQLStateInsufficientPriv, status: codes.Error},
+		{name: "reject", decision: audit.DecisionReject, sqlstate: protocol.SQLStateFeatureNotSupported, status: codes.Error},
+		{name: "shard unavailable", decision: audit.DecisionAllow, sqlstate: protocol.SQLStateConnectionFailure, status: codes.Error},
+		{name: "backend startup rejected", decision: audit.DecisionAllow, reason: "backend rejected startup", status: codes.Error},
+		{name: "query interrupted", decision: audit.DecisionAllow, queryErr: errors.New("EOF reading backend"), status: codes.Error},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := trace.NewTracerProvider(trace.WithSpanProcessor(recorder))
+			_, span := provider.Tracer("pgshard").Start(context.Background(), "query")
+			s := session{proxy: &Proxy{audit: audit.New()}}
+			s.recordQuery(span, time.Now().Add(-125*time.Microsecond), audit.Record{
+				Agent: "test", Decision: tt.decision, Route: audit.RouteKeyed, SQLState: tt.sqlstate, Reason: tt.reason,
+			}, tt.queryErr)
+			span.End()
+			recorded := recorder.Ended()[0]
+			if got := recorded.Status().Code; got != tt.status {
+				t.Fatalf("span status = %v, want %v", got, tt.status)
+			}
+			for _, attr := range recorded.Attributes() {
+				if attr.Key == "duration_us" && attr.Value.AsInt64() >= 125 {
+					return
+				}
+			}
+			t.Fatal("query span has no microsecond duration")
+		})
 	}
 }

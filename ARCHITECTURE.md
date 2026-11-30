@@ -85,8 +85,11 @@ record is never lost. The audit line carries the normalized SQL (literals
 replaced by placeholders) and a fingerprint. Raw SQL goes only to the debug log,
 which is off by default.
 
-**Tracing.** Each query gets a span and each shard step a child span. Spans are
-exported to stdout for now.
+**Tracing.** Each query gets a span and each shard step a child span. The query
+span is `Ok` for a successful allow and `Error` for a denial, rejection or
+execution failure. Its integer `duration_us` matches the JSON audit line. The
+scatter merge span covers the combined result and omits the `shard` attribute.
+Spans are exported to stdout for now.
 
 ## Error codes
 

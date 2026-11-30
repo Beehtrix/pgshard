@@ -47,7 +47,7 @@ func (l *Logger) emit(r Record) {
 		"decision", r.Decision,
 		"reason", r.Reason,
 		"sqlstate", r.SQLState,
-		"duration_ms", r.Duration.Milliseconds(),
+		"duration_us", r.Duration.Microseconds(),
 		"rows", r.Rows,
 		"sql", r.SQL,
 		"fingerprint", r.Fingerprint,
