@@ -38,7 +38,7 @@ func TestWriteDeny(t *testing.T) {
 		Decision: DecisionDeny,
 		Reason:   "operation not allowed for this agent: DELETE",
 		SQLState: "42501",
-		Duration: 1500 * time.Microsecond,
+		Duration: 125 * time.Microsecond,
 		Rows:     0,
 	})
 
@@ -54,6 +54,12 @@ func TestWriteDeny(t *testing.T) {
 	}
 	if shards, ok := got["shards"].([]any); !ok || len(shards) != 0 {
 		t.Fatalf("shards = %#v, want []", got["shards"])
+	}
+	if got["duration_us"] != float64(125) {
+		t.Fatalf("duration_us = %v, want 125", got["duration_us"])
+	}
+	if _, ok := got["duration_ms"]; ok {
+		t.Fatal("audit record still contains duration_ms")
 	}
 }
 
@@ -212,7 +218,7 @@ func TestExportOTel(t *testing.T) {
 		{"decision", attribute.StringValue(DecisionDeny)},
 		{"reason", attribute.StringValue("operation not allowed for this agent: DELETE")},
 		{"sqlstate", attribute.StringValue("42501")},
-		{"duration_ms", attribute.Int64Value(1)}, // whole ms, 1.5ms truncates
+		{"duration_us", attribute.Int64Value(1500)},
 		{"rows", attribute.Int64Value(0)},
 		{"sql", attribute.StringValue("DELETE FROM users WHERE id = $1")},
 		{"fingerprint", attribute.StringValue("")},

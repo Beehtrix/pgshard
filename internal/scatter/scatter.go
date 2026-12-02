@@ -442,10 +442,10 @@ func outcomeFrom(err error) audit.Outcome {
 }
 
 func spanEnd(span trace.Span, shard, end string) {
-	span.SetAttributes(
-		attribute.String("shard", shard),
-		attribute.String("end", end),
-	)
+	if shard != "" {
+		span.SetAttributes(attribute.String("shard", shard))
+	}
+	span.SetAttributes(attribute.String("end", end))
 	span.End()
 }
 

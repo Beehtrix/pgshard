@@ -86,13 +86,19 @@ record to the OTel log SDK. That only puts it on the SDK's own queue, which is
 exported from another goroutine, so a slow or stopped OTLP backend cannot fill
 the audit channel. The OTLP copy can be dropped. The stdout line cannot. The
 audit line carries the normalized SQL (literals replaced by placeholders) and
-a fingerprint. Raw SQL goes only to the debug log, which is off by default.
+a fingerprint. Duration is in whole microseconds (`duration_us`), because
+most denies take well under a millisecond. Raw SQL goes only to the debug
+log, which is off by default.
 
 **Tracing.** Each query gets a span and each shard step a child span. With no
 endpoint, spans are written to stdout as each one ends. With an OTLP endpoint,
 they are batched and exported every 5s. The audit record carries the root
 span's context, so the JSON line has its `trace_id` and the OTel log record
-links to the trace natively.
+links to the trace natively. The query span is Ok for an allow with no
+SQLSTATE and Error otherwise. A shard's ErrorResponse counts: its SQLSTATE
+goes on the span and the audit record, and its message text does not, because
+it can contain literal values from the query. The scatter `merge` span covers
+all shards, so it has no `shard` attribute.
 
 **Shutdown.** On SIGINT or SIGTERM the listener closes and client connections
 are closed. Then the audit channel drains, and the log and trace providers

@@ -28,10 +28,13 @@ Working:
 - A slow or paused shard fails after `query_timeout` (`57014`) instead of hanging
 
 - Audit log: one JSON line per allow, deny or reject on stdout, with agent,
-  operation, tables, shards and timing. With an OTLP endpoint set, each record
-  is also exported as an OpenTelemetry log record linked to its trace
+  operation, tables, shards and timing in microseconds (`duration_us`). A
+  keyed query the shard rejects is still an allow, with the shard's SQLSTATE.
+  With an OTLP endpoint set, each record is also exported as an
+  OpenTelemetry log record linked to its trace
 - OpenTelemetry traces for each query and each shard step, on stdout, or over
-  OTLP HTTP when an endpoint is set
+  OTLP HTTP when an endpoint is set. The query span is Ok for an allow with no
+  SQLSTATE, and Error for a deny, reject, shard failure or backend error
 
 Not working yet: everything in [Known limitations](#known-limitations).
 
@@ -272,6 +275,13 @@ These are real and mostly known:
   On shutdown pgshard waits at most
   5s per signal to flush, so 10s with both failing. The audit JSON line on stdout is the durable record. The log
   exporter (`otlploghttp`) is not v1 yet, so its API may still change.
+- **A scatter shard error can still look like success.** When one shard
+  rejects a fan-out query, the audit record has no SQLSTATE and the query
+  span is Ok. The keyed path reads the shard's SQLSTATE. Scatter does not
+  yet (#28).
+- **An interrupted reply is Error on the span only.** If a shard or the
+  client drops mid-reply, the query span is Error, but the audit record
+  reads as a clean allow with no SQLSTATE.
 - **Simple query protocol only.** Prepared statements and the extended query
   protocol are not implemented.
 - **No `BackendKeyData` or `ParameterStatus`.** `\conninfo` shows backend PID 0,
