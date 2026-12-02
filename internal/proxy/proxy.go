@@ -364,7 +364,7 @@ func (s *session) executeOn(ctx context.Context, shard config.ShardConfig, query
 		spanEnd(span, shard.Name, endReason(ctx))
 		// Pass the backend's own error through, it says more than ours would.
 		debugf("conn=%d shard=%s rejected startup", s.id, shard.Name)
-		out := audit.Outcome{Reason: "backend rejected startup"}
+		out := audit.Outcome{SQLState: protocol.ErrorCode(rejection), Reason: "backend rejected startup"}
 		if err := s.send(rejection); err != nil {
 			return out, err
 		}
@@ -456,7 +456,10 @@ func (s *session) relayUntilReady(backend net.Conn) (audit.Outcome, error) {
 				out.Rows = int(n)
 			}
 		}
+		// Only the code goes into the record. The backend's message text can
+		// hold literal values from the query.
 		if msg.Type == protocol.MsgErrorResponse {
+			out.SQLState = protocol.ErrorCode(msg)
 			out.Reason = "backend rejected query"
 		}
 		if msg.Type == protocol.MsgReadyForQuery {
