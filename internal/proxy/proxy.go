@@ -194,7 +194,7 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 	stmt, err := query.Parse(sql)
 	if err != nil {
 		reason := fmt.Sprintf("cannot parse query: %v", err)
-		span.SetStatus(codes.Error, reason)
+		span.SetStatus(codes.Error, "cannot parse query")
 		return s.fail(protocol.SQLStateFeatureNotSupported, reason)
 	}
 
