@@ -201,7 +201,7 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 			reason = err.Error()
 		}
 
-		sendErr := s.fail(protocol.SQLStateFeatureNotSupported, fmt.Sprintf("cannot parse query: %v", err))
+		sendErr := s.fail(protocol.SQLStateFeatureNotSupported, err.Error())
 		s.recordQuery(span, started, audit.Record{
 			Conn:        s.id,
 			Agent:       s.agentID,
