@@ -253,6 +253,30 @@ func ErrorResponse(code, message string) *Message {
 	return &Message{Type: MsgErrorResponse, Payload: buf.Bytes()}
 }
 
+// ErrorCode returns the SQLSTATE from an ErrorResponse, or "" if it has none.
+// The payload is fields of one type byte and a null-terminated string, ended
+// by a zero type byte. A malformed payload also gives "": the caller only
+// records the code, and "" already means unknown there.
+func ErrorCode(m *Message) string {
+	if m.Type != MsgErrorResponse {
+		return ""
+	}
+
+	b := m.Payload
+	for len(b) > 0 && b[0] != 0 {
+		field := b[0]
+		end := bytes.IndexByte(b[1:], 0)
+		if end < 0 {
+			return ""
+		}
+		if field == ErrorSqlStateCode {
+			return string(b[1 : 1+end])
+		}
+		b = b[1+end+1:]
+	}
+	return ""
+}
+
 func parseParams(b []byte) map[string]string {
 	params := make(map[string]string)
 	tokens := bytes.Split(b, []byte{0})
