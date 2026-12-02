@@ -218,7 +218,7 @@ func TestExportOTel(t *testing.T) {
 		{"decision", attribute.StringValue(DecisionDeny)},
 		{"reason", attribute.StringValue("operation not allowed for this agent: DELETE")},
 		{"sqlstate", attribute.StringValue("42501")},
-		{"duration_ms", attribute.Int64Value(1)}, // whole ms, 1.5ms truncates
+		{"duration_us", attribute.Int64Value(1500)},
 		{"rows", attribute.Int64Value(0)},
 		{"sql", attribute.StringValue("DELETE FROM users WHERE id = $1")},
 		{"fingerprint", attribute.StringValue("")},

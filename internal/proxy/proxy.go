@@ -476,7 +476,6 @@ func (s *session) recordQuery(span trace.Span, started time.Time, record audit.R
 		attribute.String("route", record.Route),
 		attribute.String("sqlstate", record.SQLState),
 		attribute.StringSlice("shards", record.Shards),
-		attribute.Int64("duration_us", record.Duration.Microseconds()),
 	)
 	switch {
 	case record.Decision != audit.DecisionAllow || record.SQLState != "" || record.Reason != "":

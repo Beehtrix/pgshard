@@ -101,7 +101,7 @@ func (l *Logger) exportOtel(r Record) {
 		attribute.String("decision", r.Decision),
 		attribute.String("reason", r.Reason),
 		attribute.String("sqlstate", r.SQLState),
-		attribute.Int64("duration_ms", r.Duration.Milliseconds()),
+		attribute.Int64("duration_us", r.Duration.Microseconds()),
 		attribute.Int("rows", r.Rows),
 		attribute.String("sql", r.SQL),
 		attribute.String("fingerprint", r.Fingerprint),

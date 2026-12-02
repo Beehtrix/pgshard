@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,8 +17,10 @@ import (
 	"github.com/faranjit/pgshard/internal/protocol"
 	"github.com/faranjit/pgshard/internal/router"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/log/noop"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -36,6 +39,12 @@ func startSessionTimeout(t *testing.T, shardAddr string, timeout time.Duration) 
 		Shards:       []config.ShardConfig{{Name: "shard0", Addr: shardAddr}},
 	}
 	p := New(cfg, router.New("id", 1), policy.New(nil), audit.New(noop.NewLoggerProvider()))
+	return startSessionWith(t, p)
+}
+
+// startSessionWith runs a session on p and returns the client end, after startup.
+func startSessionWith(t *testing.T, p *Proxy) net.Conn {
+	t.Helper()
 
 	client, server := net.Pipe()
 	t.Cleanup(func() { client.Close() })
@@ -198,12 +207,49 @@ func TestQuerySpanStatus(t *testing.T) {
 			if got := recorded.Status().Code; got != tt.status {
 				t.Fatalf("span status = %v, want %v", got, tt.status)
 			}
-			for _, attr := range recorded.Attributes() {
-				if attr.Key == "duration_us" && attr.Value.AsInt64() >= 125 {
-					return
+		})
+	}
+}
+
+// A keyed backend error must carry the backend's SQLSTATE,
+// so the audit record is not a clean allow and the span is Error.
+func TestKeyedBackendErrorSQLState(t *testing.T) {
+	tests := []struct {
+		name      string
+		reply     *protocol.Message
+		atStartup bool
+		want      string
+	}{
+		{"query error", protocol.ErrorResponse("42P01", "relation \"nope\" does not exist"), false, "42P01"},
+		{"startup rejected", protocol.ErrorResponse("3D000", "database \"nope\" does not exist"), true, "3D000"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previous := otel.GetTracerProvider()
+			rec := tracetest.NewSpanRecorder()
+			otel.SetTracerProvider(trace.NewTracerProvider(trace.WithSpanProcessor(rec)))
+			t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+			c := startSession(t, errorShard(t, tt.reply, tt.atStartup))
+			sendQuery(t, c, "SELECT * FROM nope WHERE id = 1")
+			expectTypes(t, c, protocol.MsgErrorResponse, protocol.MsgReadyForQuery)
+
+			span := rootSpan(t, rec)
+			if span.Status().Code != codes.Error {
+				t.Errorf("status = %v, want Error", span.Status().Code)
+			}
+
+			var got string
+			for _, attr := range span.Attributes() {
+				if attr.Key == "sqlstate" {
+					got = attr.Value.AsString()
 				}
 			}
-			t.Fatal("query span has no microsecond duration")
+
+			if got != tt.want {
+				t.Errorf("sqlstate = %q, want %q", got, tt.want)
+			}
 		})
 	}
 }
@@ -269,45 +315,73 @@ func rootSpan(t *testing.T, rec *tracetest.SpanRecorder) trace.ReadOnlySpan {
 	return nil
 }
 
-// A keyed backend error must carry the backend's SQLSTATE,
-// so the audit record is not a clean allow and the span is Error.
-func TestKeyedBackendErrorSQLState(t *testing.T) {
-	tests := []struct {
-		name      string
-		reply     *protocol.Message
-		atStartup bool
-		want      string
-	}{
-		{"query error", protocol.ErrorResponse("42P01", "relation \"nope\" does not exist"), false, "42P01"},
-		{"startup rejected", protocol.ErrorResponse("3D000", "database \"nope\" does not exist"), true, "3D000"},
+// memExporter keeps exported audit records. It is a copy of the one in the
+// audit tests, which this package cannot import.
+type memExporter struct {
+	mu      sync.Mutex
+	records []sdklog.Record
+}
+
+func (e *memExporter) Export(_ context.Context, rs []sdklog.Record) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, r := range rs {
+		e.records = append(e.records, r.Clone())
+	}
+	return nil
+}
+
+func (e *memExporter) Shutdown(context.Context) error   { return nil }
+func (e *memExporter) ForceFlush(context.Context) error { return nil }
+
+func (e *memExporter) first() (sdklog.Record, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.records) == 0 {
+		return sdklog.Record{}, false
+	}
+	return e.records[0], true
+}
+
+// A deny used to log duration_ms 0, because it takes well under a millisecond.
+func TestDenyDurationUs(t *testing.T) {
+	exp := &memExporter{}
+	logs := audit.New(sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(exp))))
+	go logs.Run()
+
+	cfg := &config.Config{
+		ShardKey:     "id",
+		QueryTimeout: 5 * time.Second,
+		Shards:       []config.ShardConfig{{Name: "shard0", Addr: "127.0.0.1:1"}},
+	}
+	// The test session has no agent ID, so it is unknown to this policy and
+	// every query is denied before a shard is dialled.
+	pol := policy.New([]config.AgentConfig{{ID: "reporting-bot", Operations: []string{"*"}, Tables: []string{"*"}}})
+	c := startSessionWith(t, New(cfg, router.New("id", 1), pol, logs))
+
+	sendQuery(t, c, "SELECT * FROM users WHERE id = 1")
+	expectTypes(t, c, protocol.MsgErrorResponse, protocol.MsgReadyForQuery)
+
+	// handleQuery sends the error before it writes the audit record.
+	deadline := time.Now().Add(time.Second)
+	rec, ok := exp.first()
+	for !ok && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		rec, ok = exp.first()
+	}
+	if !ok {
+		t.Fatal("no audit record exported")
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			previous := otel.GetTracerProvider()
-			rec := tracetest.NewSpanRecorder()
-			otel.SetTracerProvider(trace.NewTracerProvider(trace.WithSpanProcessor(rec)))
-			t.Cleanup(func() { otel.SetTracerProvider(previous) })
-
-			c := startSession(t, errorShard(t, tt.reply, tt.atStartup))
-			sendQuery(t, c, "SELECT * FROM nope WHERE id = 1")
-			expectTypes(t, c, protocol.MsgErrorResponse, protocol.MsgReadyForQuery)
-
-			span := rootSpan(t, rec)
-			if span.Status().Code != codes.Error {
-				t.Errorf("status = %v, want Error", span.Status().Code)
-			}
-
-			var got string
-			for _, attr := range span.Attributes() {
-				if attr.Key == "sqlstate" {
-					got = attr.Value.AsString()
-				}
-			}
-
-			if got != tt.want {
-				t.Errorf("sqlstate = %q, want %q", got, tt.want)
-			}
-		})
+	got := map[string]attribute.Value{}
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		got[string(kv.Key)] = kv.Value
+		return true
+	})
+	if got["decision"].AsString() != audit.DecisionDeny {
+		t.Fatalf("decision = %q, want deny", got["decision"].AsString())
+	}
+	if us := got["duration_us"].AsInt64(); us <= 0 {
+		t.Errorf("duration_us = %d, want > 0", us)
 	}
 }
