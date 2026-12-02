@@ -16,6 +16,7 @@ import (
 	"github.com/faranjit/pgshard/internal/protocol"
 	"github.com/faranjit/pgshard/internal/router"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/log/noop"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -33,7 +34,7 @@ func startSessionTimeout(t *testing.T, shardAddr string, timeout time.Duration) 
 		QueryTimeout: timeout,
 		Shards:       []config.ShardConfig{{Name: "shard0", Addr: shardAddr}},
 	}
-	p := New(cfg, router.New("id", 1), policy.New(nil), audit.New())
+	p := New(cfg, router.New("id", 1), policy.New(nil), audit.New(noop.NewLoggerProvider()))
 
 	client, server := net.Pipe()
 	t.Cleanup(func() { client.Close() })
@@ -187,7 +188,7 @@ func TestQuerySpanStatus(t *testing.T) {
 			recorder := tracetest.NewSpanRecorder()
 			provider := trace.NewTracerProvider(trace.WithSpanProcessor(recorder))
 			_, span := provider.Tracer("pgshard").Start(context.Background(), "query")
-			s := session{proxy: &Proxy{audit: audit.New()}}
+			s := session{proxy: &Proxy{audit: audit.New(noop.NewLoggerProvider())}}
 			s.recordQuery(span, time.Now().Add(-125*time.Microsecond), audit.Record{
 				Agent: "test", Decision: tt.decision, Route: audit.RouteKeyed, SQLState: tt.sqlstate, Reason: tt.reason,
 			}, tt.queryErr)
