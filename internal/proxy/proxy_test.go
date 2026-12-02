@@ -334,13 +334,13 @@ func (e *memExporter) Export(_ context.Context, rs []sdklog.Record) error {
 func (e *memExporter) Shutdown(context.Context) error   { return nil }
 func (e *memExporter) ForceFlush(context.Context) error { return nil }
 
-func (e *memExporter) first() (sdklog.Record, bool) {
+func (e *memExporter) record(i int) (sdklog.Record, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if len(e.records) == 0 {
+	if len(e.records) <= i {
 		return sdklog.Record{}, false
 	}
-	return e.records[0], true
+	return e.records[i], true
 }
 
 // A deny used to log duration_ms 0, because it takes well under a millisecond.
@@ -359,18 +359,23 @@ func TestDenyDurationUs(t *testing.T) {
 	pol := policy.New([]config.AgentConfig{{ID: "reporting-bot", Operations: []string{"*"}, Tables: []string{"*"}}})
 	c := startSessionWith(t, New(cfg, router.New("id", 1), pol, logs))
 
-	sendQuery(t, c, "SELECT * FROM users WHERE id = 1")
-	expectTypes(t, c, protocol.MsgErrorResponse, protocol.MsgReadyForQuery)
+	// The first query in the binary pays a one-time setup cost of a few ms
+	// (measured 4.8ms), which would hide a millisecond regression. Check the
+	// second deny, which takes a few hundred µs.
+	for range 2 {
+		sendQuery(t, c, "SELECT * FROM users WHERE id = 1")
+		expectTypes(t, c, protocol.MsgErrorResponse, protocol.MsgReadyForQuery)
+	}
 
 	// handleQuery sends the error before it writes the audit record.
 	deadline := time.Now().Add(time.Second)
-	rec, ok := exp.first()
+	rec, ok := exp.record(1)
 	for !ok && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
-		rec, ok = exp.first()
+		rec, ok = exp.record(1)
 	}
 	if !ok {
-		t.Fatal("no audit record exported")
+		t.Fatal("no second audit record exported")
 	}
 
 	got := map[string]attribute.Value{}
