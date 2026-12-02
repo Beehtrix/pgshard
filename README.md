@@ -281,7 +281,7 @@ These are real and mostly known:
   yet (#28).
 - **An interrupted reply is Error on the span only.** If a shard or the
   client drops mid-reply, the query span is Error, but the audit record
-  reads as a clean allow with no SQLSTATE.
+  reads as a clean allow with no SQLSTATE (#32).
 - **Simple query protocol only.** Prepared statements and the extended query
   protocol are not implemented.
 - **No `BackendKeyData` or `ParameterStatus`.** `\conninfo` shows backend PID 0,
