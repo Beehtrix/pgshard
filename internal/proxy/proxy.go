@@ -193,9 +193,25 @@ func (s *session) handleQuery(msg *protocol.Message) error {
 
 	stmt, err := query.Parse(sql)
 	if err != nil {
-		reason := fmt.Sprintf("cannot parse query: %v", err)
-		span.SetStatus(codes.Error, "cannot parse query")
-		return s.fail(protocol.SQLStateFeatureNotSupported, reason)
+		// The parser quotes the token it stopped at, which can be a literal from the query.
+		// The client sent that SQL, so it gets the full text. The record and span get fixed text.
+		// There is no tree, so sql and fingerprint stay empty.
+		reason := "cannot parse query"
+		if errors.Is(err, query.ErrEmptyQuery) || errors.Is(err, query.ErrMultiStatement) {
+			reason = err.Error()
+		}
+
+		sendErr := s.fail(protocol.SQLStateFeatureNotSupported, err.Error())
+		s.recordQuery(span, started, audit.Record{
+			Conn:        s.id,
+			Agent:       s.agentID,
+			Route:       audit.RouteNone,
+			Decision:    audit.DecisionReject,
+			Reason:      reason,
+			SQLState:    protocol.SQLStateFeatureNotSupported,
+			SpanContext: sc,
+		}, sendErr)
+		return sendErr
 	}
 
 	norm, fp := queryShape(sql)

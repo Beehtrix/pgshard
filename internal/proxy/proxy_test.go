@@ -7,14 +7,17 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/faranjit/pgshard/internal/agent"
 	"github.com/faranjit/pgshard/internal/audit"
 	"github.com/faranjit/pgshard/internal/config"
 	"github.com/faranjit/pgshard/internal/policy"
 	"github.com/faranjit/pgshard/internal/protocol"
+	"github.com/faranjit/pgshard/internal/query"
 	"github.com/faranjit/pgshard/internal/router"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -88,6 +91,24 @@ func expectTypes(t *testing.T, c net.Conn, want ...byte) []*protocol.Message {
 		got = append(got, msg)
 	}
 	return got
+}
+
+// waitRecord waits for audit record i. handleQuery sends the reply before it
+// writes the record, so the record can lag the client a little.
+func waitRecord(t *testing.T, exp *memExporter, i int) sdklog.Record {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+
+	for time.Now().Before(deadline) {
+		if rec, ok := exp.record(i); ok {
+			return rec
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatalf("no audit record %d exported", i)
+
+	return sdklog.Record{}
 }
 
 // A dead shard must produce an error, and the session must stay usable.
@@ -367,18 +388,9 @@ func TestDenyDurationUs(t *testing.T) {
 		expectTypes(t, c, protocol.MsgErrorResponse, protocol.MsgReadyForQuery)
 	}
 
-	// handleQuery sends the error before it writes the audit record.
-	deadline := time.Now().Add(time.Second)
-	rec, ok := exp.record(1)
-	for !ok && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-		rec, ok = exp.record(1)
-	}
-	if !ok {
-		t.Fatal("no second audit record exported")
-	}
-
 	got := map[string]attribute.Value{}
+
+	rec := waitRecord(t, exp, 1)
 	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
 		got[string(kv.Key)] = kv.Value
 		return true
@@ -388,5 +400,121 @@ func TestDenyDurationUs(t *testing.T) {
 	}
 	if us := got["duration_us"].AsInt64(); us <= 0 {
 		t.Errorf("duration_us = %d, want > 0", us)
+	}
+}
+
+// A query that does not parse is a reject. The parser quotes the token it
+// stopped at, which can be a literal, so its text goes to the client only.
+func TestParseErrorAudit(t *testing.T) {
+	tests := []struct {
+		name    string
+		sql     string
+		client  string // part of the message the client gets
+		reason  string // audit reason and span status
+		literal string // must not reach the audit record or the span
+	}{
+		{"literal is the bad token", "SELECT * FROM users WHERE ssn = '123-45-6789' '987-65-4321'",
+			`syntax error at or near "'987-65-4321'"`, "cannot parse query", "987-65-4321"},
+		{"unterminated string", "SELECT * FROM users WHERE ssn = '123-45-6789",
+			`unterminated quoted string at or near "'123-45-6789"`, "cannot parse query", "123-45-6789"},
+		// The parser stops at the end here, so its message holds no literal.
+		// On its own this case would not catch a leak.
+		{"end of input", "SELECT * FROM users WHERE ssn = '123-45-6789' AND",
+			"syntax error at end of input", "cannot parse query", "123-45-6789"},
+		{"multiple statements", "SELECT * FROM users WHERE ssn = '123-45-6789'; SELECT 1",
+			query.ErrMultiStatement.Error(), query.ErrMultiStatement.Error(), "123-45-6789"},
+		{"empty", "", query.ErrEmptyQuery.Error(), query.ErrEmptyQuery.Error(), ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previous := otel.GetTracerProvider()
+			rec := tracetest.NewSpanRecorder()
+			otel.SetTracerProvider(trace.NewTracerProvider(trace.WithSpanProcessor(rec)))
+			t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+			exp := &memExporter{}
+			logs := audit.New(sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(exp))))
+			go logs.Run()
+
+			// The shard answers the second, valid query.
+			cfg := &config.Config{
+				ShardKey:     "id",
+				QueryTimeout: 5 * time.Second,
+				Shards:       []config.ShardConfig{{Name: "shard0", Addr: errorShard(t, protocol.CommandComplete("SELECT 0"), false)}},
+			}
+			c := startSessionWith(t, New(cfg, router.New("id", 1), policy.New(nil), logs))
+
+			leaks := func(s string) bool { return tt.literal != "" && strings.Contains(s, tt.literal) }
+
+			sendQuery(t, c, tt.sql)
+			msgs := expectTypes(t, c, protocol.MsgErrorResponse, protocol.MsgReadyForQuery)
+			if code := protocol.ErrorCode(msgs[0]); code != protocol.SQLStateFeatureNotSupported {
+				t.Errorf("client sqlstate = %q, want %q", code, protocol.SQLStateFeatureNotSupported)
+			}
+			if !bytes.Contains(msgs[0].Payload, []byte(tt.client)) {
+				t.Errorf("client message %q does not contain %q", msgs[0].Payload, tt.client)
+			}
+
+			// Before the second query, which ends a root span of its own.
+			span := rootSpan(t, rec)
+			if st := span.Status(); st.Code != codes.Error || st.Description != tt.reason {
+				t.Errorf("span status = %v %q, want Error %q", st.Code, st.Description, tt.reason)
+			}
+			spanAttrs := map[string]string{}
+			for _, kv := range span.Attributes() {
+				spanAttrs[string(kv.Key)] = kv.Value.String()
+				if leaks(kv.Value.String()) {
+					t.Errorf("span attribute %s holds the literal: %s", kv.Key, kv.Value.String())
+				}
+			}
+			for k, want := range map[string]string{
+				"agent":    agent.Anonymous,
+				"decision": audit.DecisionReject,
+				"sqlstate": protocol.SQLStateFeatureNotSupported,
+			} {
+				if spanAttrs[k] != want {
+					t.Errorf("span %s = %q, want %q", k, spanAttrs[k], want)
+				}
+			}
+			if len(span.Events()) != 0 {
+				t.Errorf("span has %d events, want none", len(span.Events()))
+			}
+
+			record := waitRecord(t, exp, 0)
+			if record.TraceID() != span.SpanContext().TraceID() {
+				t.Errorf("record trace ID = %s, want the span's %s", record.TraceID(), span.SpanContext().TraceID())
+			}
+			got := map[string]attribute.Value{}
+			record.WalkAttributes(func(kv attribute.KeyValue) bool {
+				got[string(kv.Key)] = kv.Value
+				if leaks(kv.Value.String()) {
+					t.Errorf("audit %s holds the literal: %s", kv.Key, kv.Value.String())
+				}
+				return true
+			})
+			for k, want := range map[string]string{
+				"decision":    audit.DecisionReject,
+				"sqlstate":    protocol.SQLStateFeatureNotSupported,
+				"reason":      tt.reason,
+				"route":       audit.RouteNone,
+				"op":          "",
+				"sql":         "",
+				"fingerprint": "",
+			} {
+				if v, ok := got[k]; !ok || v.AsString() != want {
+					t.Errorf("audit %s = %q (present %v), want %q", k, v.AsString(), ok, want)
+				}
+			}
+			for _, k := range []string{"tables", "shards"} {
+				if n := len(got[k].AsStringSlice()); n != 0 {
+					t.Errorf("audit %s has %d entries, want none", k, n)
+				}
+			}
+
+			// The session stays open.
+			sendQuery(t, c, "SELECT * FROM users WHERE id = 1")
+			expectTypes(t, c, protocol.MsgCommandComplete, protocol.MsgReadyForQuery)
+		})
 	}
 }
