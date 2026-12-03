@@ -18,6 +18,7 @@ internal/agent      read pgshard.agent_id from the options parameter
   v
 internal/query      parse with pg_query_go, one AST walk collects the
                     operation, tables, functions and flags
+                    query does not parse                -> 0A000 on reject
 internal/policy     allow or deny for this agent        -> 42501 on deny
 internal/router     pick a shard from the shard key     -> 0A000 on reject
   |
@@ -86,9 +87,12 @@ record to the OTel log SDK. That only puts it on the SDK's own queue, which is
 exported from another goroutine, so a slow or stopped OTLP backend cannot fill
 the audit channel. The OTLP copy can be dropped. The stdout line cannot. The
 audit line carries the normalized SQL (literals replaced by placeholders) and
-a fingerprint. Duration is in whole microseconds (`duration_us`), because
-most denies take well under a millisecond. Raw SQL goes only to the debug
-log, which is off by default.
+a fingerprint. A query that does not parse has neither. Its reason and span
+status are fixed text: "cannot parse query", or the error's own text for an
+empty or multi-statement query. The parser's message quotes the token it
+stopped at, which can be a literal, so only the client gets it. Duration is
+in whole microseconds (`duration_us`), because most denies take well under
+a millisecond. Raw SQL goes only to the debug log, which is off by default.
 
 **Tracing.** Each query gets a span and each shard step a child span. With no
 endpoint, spans are written to stdout as each one ends. With an OTLP endpoint,
@@ -111,7 +115,7 @@ hold the exit longer than 10s.
 | SQLSTATE | Meaning                                                  |
 | -------- | -------------------------------------------------------- |
 | `42501`  | Policy denied the query                                  |
-| `0A000`  | The router does not support this statement shape         |
+| `0A000`  | Query does not parse, or the router does not support it  |
 | `08006`  | A shard is unreachable                                   |
 | `57014`  | A shard did not answer within `query_timeout`            |
 
