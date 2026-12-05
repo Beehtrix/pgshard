@@ -22,7 +22,15 @@ run_pgbench() {
 
 check_route shard0 5432
 # The distroless proxy has no shell for a compose healthcheck, so wait here.
-until pg_isready -q -h proxy -p 6161; do sleep 1; done
+i=0
+until pg_isready -q -h proxy -p 6161; do
+    i=$((i + 1))
+    if [ "$i" -ge 60 ]; then
+        echo "proxy did not accept connections after 60s" >&2
+        exit 1
+    fi
+    sleep 1
+done
 check_route proxy 6161
 pgbench --version
 run_pgbench shard0 5432 100 >/dev/null
