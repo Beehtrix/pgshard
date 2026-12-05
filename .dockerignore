@@ -1,0 +1,7 @@
+# Allow-list: the build needs only the Go sources and the bench config.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!bench/pgshard.yaml

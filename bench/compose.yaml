@@ -21,22 +21,14 @@ services:
   shard1: *shard
 
   proxy:
-    image: golang:1.26.11-trixie@sha256:9d04cecbc3a5e9781700b86e19d52cb120f13a4bd201f5efb35de29e4c25ba1d
-    working_dir: /src
-    volumes:
-      - ..:/src:ro
-    command: ["go", "run", "-buildvcs=false", "./cmd/pgshard", "-config", "bench/pgshard.yaml"]
+    build:
+      context: ..
+      dockerfile: bench/Dockerfile
     depends_on:
       shard0:
         condition: service_healthy
       shard1:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/6161"]
-      interval: 3s
-      timeout: 2s
-      start_period: 3m
-      retries: 60
 
   bench:
     image: *postgres
@@ -49,4 +41,4 @@ services:
     entrypoint: ["sh", "/bench/measure.sh"]
     depends_on:
       proxy:
-        condition: service_healthy
+        condition: service_started
