@@ -18,6 +18,7 @@ import (
 	"github.com/faranjit/pgshard/internal/query"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -435,7 +436,13 @@ func outcomeFrom(err error) audit.Outcome {
 	}
 
 	if fe.message == "" {
-		return audit.Outcome{Reason: fe.Error()}
+		// The backend message can carry literals, so only its SQLSTATE is
+		// recorded. The reason stays fixed text.
+		out := audit.Outcome{Reason: fe.Error()}
+		if fe.backend != nil {
+			out.SQLState = protocol.ErrorCode(fe.backend)
+		}
+		return out
 	}
 
 	return audit.Outcome{SQLState: fe.code, Reason: fe.message}
@@ -446,6 +453,15 @@ func spanEnd(span trace.Span, shard, end string) {
 		span.SetAttributes(attribute.String("shard", shard))
 	}
 	span.SetAttributes(attribute.String("end", end))
+	// A cancelled sibling did not fail: the proxy cancelled it, so it stays Unset and the
+	// trace points at the shard that broke. The description is the fixed `end` value, never
+	// backend text.
+	switch end {
+	case "ok":
+		span.SetStatus(codes.Ok, "")
+	case "error", "timeout":
+		span.SetStatus(codes.Error, end)
+	}
 	span.End()
 }
 

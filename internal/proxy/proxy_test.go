@@ -232,6 +232,36 @@ func TestQuerySpanStatus(t *testing.T) {
 	}
 }
 
+// A shard step span reports what its `end` attribute says: a clean step is Ok, a failed
+// or timed-out one is Error, and a cancelled sibling stays Unset because the proxy, not
+// the shard, cancelled it.
+func TestShardSpanEndStatus(t *testing.T) {
+	tests := []struct {
+		end  string
+		want codes.Code
+	}{
+		{"ok", codes.Ok},
+		{"error", codes.Error},
+		{"timeout", codes.Error},
+		{"canceled", codes.Unset},
+	}
+	for _, tt := range tests {
+		t.Run(tt.end, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := trace.NewTracerProvider(trace.WithSpanProcessor(recorder))
+			_, span := provider.Tracer("pgshard").Start(context.Background(), "dial")
+			spanEnd(span, "shard0", tt.end)
+			ended := recorder.Ended()
+			if len(ended) != 1 {
+				t.Fatalf("recorded %d spans, want 1", len(ended))
+			}
+			if got := ended[0].Status().Code; got != tt.want {
+				t.Fatalf("span status = %v, want %v for end=%q", got, tt.want, tt.end)
+			}
+		})
+	}
+}
+
 // A keyed backend error must carry the backend's SQLSTATE,
 // so the audit record is not a clean allow and the span is Error.
 func TestKeyedBackendErrorSQLState(t *testing.T) {

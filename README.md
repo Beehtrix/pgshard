@@ -74,6 +74,9 @@ CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL);
 Routing is `id % 2`, so `id=4` goes to shard0 and `id=7` goes to shard1. You can
 check by querying each shard directly on 5432 and 5433.
 
+For a direct-to-shard versus through-proxy latency and throughput comparison, run
+`make bench`. The [benchmark guide](bench/README.md) has the workload and a measured baseline.
+
 ## Exporting traces and audit logs
 
 With no OTLP endpoint set, nothing leaves the machine. Spans are printed to
@@ -321,9 +324,9 @@ internal/scatter   fan-out and merge for keyless SELECTs
 
 ## Contributing
 
-Issues and pull requests are welcome. Run `go test ./...` before sending a
-change, and check anything that touches the wire with a real `psql` client.
-New dependencies need a reason, so please open an issue first.
+Issues and pull requests are welcome. The [contributing guide](CONTRIBUTING.md)
+explains how to run the checks, verify wire changes with `psql`, discuss new
+dependencies and send a pull request.
 
 ## License
 

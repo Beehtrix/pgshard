@@ -533,6 +533,15 @@ func spanEnd(span trace.Span, shard, end string) {
 		attribute.String("shard", shard),
 		attribute.String("end", end),
 	)
+	// A cancelled sibling did not fail: the proxy cancelled it, so it stays Unset and the
+	// trace points at the shard that broke. The description is the fixed `end` value, never
+	// backend text.
+	switch end {
+	case "ok":
+		span.SetStatus(codes.Ok, "")
+	case "error", "timeout":
+		span.SetStatus(codes.Error, end)
+	}
 	span.End()
 }
 
