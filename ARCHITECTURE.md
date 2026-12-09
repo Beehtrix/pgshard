@@ -18,7 +18,9 @@ internal/agent      read pgshard.agent_id from the options parameter
   v
 internal/query      parse with pg_query_go, one AST walk collects the
                     operation, tables, functions and flags
-                    query does not parse                -> 0A000 on reject
+                    syntax error                        -> 42601 on reject
+                    several statements in one message   -> 0A000 on reject
+                    empty query                         -> EmptyQueryResponse
 internal/policy     allow or deny for this agent        -> 42501 on deny
 internal/router     pick a shard from the shard key     -> 0A000 on reject
   |
@@ -115,7 +117,8 @@ hold the exit longer than 10s.
 | SQLSTATE | Meaning                                                  |
 | -------- | -------------------------------------------------------- |
 | `42501`  | Policy denied the query                                  |
-| `0A000`  | Query does not parse, or the router does not support it  |
+| `42601`  | The query does not parse                                  |
+| `0A000`  | Several statements in one message, or the router does not support it |
 | `08006`  | A shard is unreachable                                   |
 | `57014`  | A shard did not answer within `query_timeout`            |
 
