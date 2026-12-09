@@ -90,8 +90,9 @@ exported from another goroutine, so a slow or stopped OTLP backend cannot fill
 the audit channel. The OTLP copy can be dropped. The stdout line cannot. The
 audit line carries the normalized SQL (literals replaced by placeholders) and
 a fingerprint. A query that does not parse has neither. Its reason and span
-status are fixed text: "cannot parse query", or the error's own text for an
-empty or multi-statement query. The parser's message quotes the token it
+status are fixed text: "cannot parse query" for a syntax error, or the error's
+own text for a multi-statement query. An empty query is an allow with no
+SQLSTATE and no reason, and no error reply. The parser's message quotes the token it
 stopped at, which can be a literal, so only the client gets it. Duration is
 in whole microseconds (`duration_us`), because most denies take well under
 a millisecond. Raw SQL goes only to the debug log, which is off by default.
